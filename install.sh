@@ -56,7 +56,7 @@ ASCII=0
 declare -A SIM_DONE=()
 
 DISTRO="" FAMILY="" DIST_VER="" DIST_LABEL=""
-OS_ID="" OS_VER="" OS_PRETTY=""
+OS_ID="" OS_VER="" OS_PRETTY="" OS_CODENAME=""
 HOST_NAME="" HOST_IP="" MEM_MB=0 DISK_GB=""
 
 STEPS=()
@@ -86,6 +86,9 @@ Usage :
   bash install.sh --simulation --deja-installe grafana
                                          simulation d'un serveur où Grafana
                                          est déjà présent (zabbix, grafana, wazuh)
+  bash install.sh --simulation --simuler-blocage
+                                         simulation d'un réseau qui bloque les
+                                         dépôts, pour voir la réparation automatique
   bash install.sh --ascii                affichage sans caractères spéciaux
   bash install.sh --aide                 cette aide
 EOF
@@ -101,6 +104,7 @@ parse_args() {
         IFS=',' read -ra _deja <<<"${2:-}"
         for t in "${_deja[@]}"; do SIM_DONE[$t]=1; done
         shift ;;
+      --simuler-blocage) SIM_BLOCK=1 ;;
       --ascii) ASCII=1 ;;
       -h|--aide|--help) usage; exit 0 ;;
       -v|--version) printf '%s\n' "$APP_VERSION"; exit 0 ;;
@@ -577,10 +581,10 @@ detect_system() {
   MEM_MB="${MEM_MB:-0}"
   DISK_GB=$(df -P -BG / 2>/dev/null | awk 'NR == 2 {gsub("G", "", $4); print $4}')
   if [[ -r /etc/os-release ]]; then
-    IFS='|' read -r OS_ID OS_VER OS_PRETTY < <(
+    IFS='|' read -r OS_ID OS_VER OS_PRETTY OS_CODENAME < <(
       # shellcheck disable=SC1091
       . /etc/os-release
-      printf '%s|%s|%s\n' "${ID:-}" "${VERSION_ID:-}" "${PRETTY_NAME:-}"
+      printf '%s|%s|%s|%s\n' "${ID:-}" "${VERSION_ID:-}" "${PRETTY_NAME:-}" "${VERSION_CODENAME:-}"
     )
   fi
   if [[ -n "$FORCE_DISTRO" ]]; then
@@ -597,6 +601,7 @@ internet_ok() { timeout 8 bash -c 'exec 3<>/dev/tcp/repo.zabbix.com/443' 2>/dev/
 setup_files() {
   local stamp
   stamp=$(date +%Y-%m-%d_%Hh%M)
+  BACKUP_DIR="$STATE_DIR/sauvegardes/$stamp"
   if (( SIMULATION )); then return 0; fi
   OUT_DIR="$SCRIPT_DIR"
   if ! mkdir -p "$OUT_DIR/logs" "$OUT_DIR/recaps" 2>/dev/null || ! touch "$OUT_DIR/logs/.ecriture" 2>/dev/null; then
@@ -630,9 +635,8 @@ check_system() {
   elif internet_ok; then
     ok_line "Accès Internet"
   else
-    err_line "Pas d'accès Internet : repo.zabbix.com injoignable."
-    note "Vérifiez la passerelle et le DNS (/etc/resolv.conf), puis relancez."
-    exit 1
+    warn_line "Pas de connexion directe à Internet (repo.zabbix.com, port 443)."
+    note "Le programme va chercher la cause et essayer de la corriger."
   fi
   ok_kv "Serveur" "$HOST_NAME  $G_MID  $HOST_IP"
   ok_kv "Mémoire" "$(mem_label)  $G_MID  ${DISK_GB:-?} Go libres sur /"
@@ -713,6 +717,477 @@ present() { # outil → 0 si déjà installé sur ce serveur
 
 mark_done() {
   if (( SIMULATION )); then SIM_DONE[$1]=1; else : >"$STATE_DIR/$1.done"; fi
+}
+
+# =============================================================================
+#  Accès aux dépôts : vérification et réparation automatique
+#  Réseau filtré (pare-feu FortiGate…), DNS, heure, IPv6, certificats, proxy
+# =============================================================================
+BACKUP_DIR=""
+FORCE_IPV4=0
+PROXY_URL=""
+DNS_MODE="" DNS_IFACE="" DNS_CHANGED=0
+TIME_REMOTE=""
+REPAIRS=()
+LAST_OUT=""
+FIX_APPLIED=0
+SIM_BLOCK=0 SIM_HTTPS_DONE=0
+D_DNS=1 D_TIME=0 D_HTTP=1 D_HTTP_APP="" D_HTTPS=1 D_IPV6=1 D_CA=1
+PROBE_CODE="" PROBE_EXIT=0 PROBE_BLOCK=0 PROBE_APP=""
+
+# curl passe en IPv4 quand le réseau IPv6 est défaillant
+curl() { if (( FORCE_IPV4 )); then command curl -4 "$@"; else command curl "$@"; fi; }
+
+pkg_refresh() { # mise à jour de la liste des paquets
+  if (( SIMULATION )); then
+    if is_deb; then SIM_CMDS+=("apt-get update"); else SIM_CMDS+=("dnf makecache --refresh"); fi
+    if (( SIM_BLOCK && ! SIM_HTTPS_DONE )); then return 1; fi
+    return 0
+  fi
+  if is_deb; then
+    apt_get --error-on=any update
+  else
+    timeout 900 dnf -y makecache --refresh
+  fi
+}
+
+spin_run() { # libellé fonction → code de retour (sortie dans LAST_OUT et le journal)
+  local label="$1" fn="$2" t0=$SECONDS i=0 rc=0
+  if (( SIMULATION )); then
+    SIM_CMDS=()
+    "$fn" </dev/null || rc=$?
+    return "$rc"
+  fi
+  LAST_OUT=$(mktemp)
+  printf '\n----- %s -----\n' "$label" >>"$LOG_FILE"
+  ( set -eE; "$fn" ) </dev/null >"$LAST_OUT" 2>&1 &
+  STEP_PID=$!
+  if (( TTY_OUT )); then
+    printf '%s' "$HIDE"
+    while kill -0 "$STEP_PID" 2>/dev/null; do
+      printf '%s  %s%s%s  %s  %s%s%s' "$CLR" "$ACC" "${SPIN[i % ${#SPIN[@]}]}" "$C0" "$label" \
+        "$DIM" "$(fmt_dur $(( SECONDS - t0 )))" "$C0"
+      i=$(( i + 1 ))
+      sleep 0.1
+    done
+    printf '%s%s' "$CLR" "$SHOW"
+  fi
+  wait "$STEP_PID" || rc=$?
+  STEP_PID=""
+  cat "$LAST_OUT" >>"$LOG_FILE"
+  return "$rc"
+}
+
+print_sim_cmds() {
+  local c
+  if (( SIMULATION )); then
+    for c in "${SIM_CMDS[@]}"; do printf '            %s$ %s%s\n' "$DIM" "$c" "$C0"; done
+    SIM_CMDS=()
+  fi
+  return 0
+}
+
+fix_line() { # état (ok|nul|ko) libellé résultat
+  local sym="$G_OK" col="$OK" dots
+  case "$1" in nul) sym="$G_DOT"; col="$DIM" ;; ko) sym="$G_ERR"; col="$ERR" ;; esac
+  dots=$(( LABEL_W + 7 - $(vlen "$2") ))
+  if (( dots < 3 )); then dots=3; fi
+  printf '%s  %s%s%s  %s %s%s%s %s%s%s\n' "$CLR" "$col" "$sym" "$C0" "$2" "$RULE" "$(rep "$G_DOT" "$dots")" "$C0" "$col" "$3" "$C0"
+  print_sim_cmds
+}
+
+diag_kv() { # état (ok|ko|na) libellé texte
+  case "$1" in
+    ok) printf '  %s%s%s  %s%s\n' "$OK" "$G_OK" "$C0" "$(pad "$2" 16)" "$3" ;;
+    ko) printf '  %s%s%s  %s%s%s%s\n' "$WARN" "$G_WARN" "$C0" "$(pad "$2" 16)" "$WARN" "$3" "$C0" ;;
+    *)  printf '  %s%s%s  %s%s%s%s\n' "$DIM" "$G_DOT" "$C0" "$(pad "$2" 16)" "$DIM" "$3" "$C0" ;;
+  esac
+}
+
+# Petit fichier du dépôt officiel de la distribution (sans « http:// »)
+official_path() {
+  local arch
+  arch=$(uname -m)
+  case "$DISTRO" in
+    debian)    printf 'deb.debian.org/debian/dists/%s/InRelease' "${OS_CODENAME:-stable}" ;;
+    ubuntu)    printf 'archive.ubuntu.com/ubuntu/dists/%s/InRelease' "${OS_CODENAME:-noble}" ;;
+    almalinux) printf 'repo.almalinux.org/almalinux/%s/BaseOS/%s/os/repodata/repomd.xml' "$DIST_VER" "$arch" ;;
+    rocky)     printf 'dl.rockylinux.org/pub/rocky/%s/BaseOS/%s/os/repodata/repomd.xml' "$DIST_VER" "$arch" ;;
+  esac
+}
+
+pkg_user_agent() {
+  if is_deb; then printf 'Debian APT-HTTP/1.3 (2.6.1)'; else printf 'libdnf (%s; generic; Linux.%s)' "$DIST_LABEL" "$(uname -m)"; fi
+}
+
+probe() { # url [user-agent] → PROBE_CODE, PROBE_EXIT, PROBE_BLOCK, PROBE_APP
+  local body opts=(-s -L -m 15 -o)
+  body=$(mktemp)
+  opts+=("$body" -w '%{http_code}')
+  if [[ -n "${2:-}" ]]; then opts+=(-A "$2"); fi
+  PROBE_EXIT=0
+  PROBE_CODE=$(curl "${opts[@]}" "$1" 2>/dev/null) || PROBE_EXIT=$?
+  PROBE_BLOCK=0
+  PROBE_APP=""
+  if grep -qiE 'fortigate|fortinet|fortiguard|application blocked|web page blocked|web filter|access denied by|has been blocked' "$body" 2>/dev/null; then
+    PROBE_BLOCK=1
+    PROBE_APP=$(sed 's/<[^>]*>/\n/g' "$body" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//' | grep -v '^$' \
+      | grep -A1 -x 'Application' | tail -n 1)
+    if [[ "$PROBE_APP" == "Application" ]]; then PROBE_APP=""; fi
+  fi
+  rm -f "$body"
+}
+
+time_offset() { # → écart en secondes avec l'heure d'Internet (vide si inconnu)
+  local d r
+  d=$(curl -skI -m 10 https://repo.zabbix.com/ 2>/dev/null | tr -d '\r' | awk -F': ' 'tolower($1) == "date" {print $2; exit}')
+  if [[ -z "$d" ]]; then return 0; fi
+  r=$(date -d "$d" +%s 2>/dev/null) || return 0
+  TIME_REMOTE="$r"
+  printf '%s' $(( r - $(date +%s) ))
+}
+
+diagnose() {
+  local path host ua off free
+  path=$(official_path)
+  host="${path%%/*}"
+  ua=$(pkg_user_agent)
+  blank
+  title "Diagnostic"
+
+  probe "https://$host/"
+  if (( PROBE_EXIT == 6 )); then
+    D_DNS=0; diag_kv ko "DNS" "impossible de trouver $host"
+  else
+    D_DNS=1; diag_kv ok "DNS" "les noms de domaine se résolvent"
+  fi
+
+  off=$(time_offset)
+  if [[ -z "$off" ]]; then
+    D_TIME=0; diag_kv na "Heure" "non vérifiée"
+  elif (( ${off#-} > 300 )); then
+    D_TIME="$off"; diag_kv ko "Heure" "décalée de $(fmt_dur "${off#-}")"
+  else
+    D_TIME=0; diag_kv ok "Heure" "correcte"
+  fi
+
+  probe "http://$path" "$ua"
+  if (( PROBE_BLOCK )); then
+    D_HTTP=0; D_HTTP_APP="$PROBE_APP"
+    diag_kv ko "HTTP" "bloqué par un pare-feu${PROBE_APP:+ (application « $PROBE_APP »)}"
+  elif [[ "$PROBE_CODE" == "200" ]]; then
+    D_HTTP=1; diag_kv ok "HTTP" "le dépôt officiel répond"
+  else
+    D_HTTP=0; diag_kv ko "HTTP" "refusé ou injoignable (code $PROBE_CODE)"
+  fi
+
+  probe "https://$path" "$ua"
+  if (( PROBE_BLOCK )); then
+    D_HTTPS=0; diag_kv ko "HTTPS" "bloqué par un pare-feu${PROBE_APP:+ (application « $PROBE_APP »)}"
+    if [[ -z "$D_HTTP_APP" ]]; then D_HTTP_APP="$PROBE_APP"; fi
+  elif [[ "$PROBE_CODE" == "200" ]]; then
+    D_HTTPS=1; diag_kv ok "HTTPS" "le dépôt officiel répond"
+  elif (( PROBE_EXIT == 35 || PROBE_EXIT == 60 || PROBE_EXIT == 77 )); then
+    D_HTTPS=0; diag_kv ko "HTTPS" "erreur de certificat (heure, certificats ou inspection SSL)"
+  else
+    D_HTTPS=0; diag_kv ko "HTTPS" "refusé ou injoignable (code $PROBE_CODE)"
+  fi
+
+  D_IPV6=1
+  if ip -6 route show default 2>/dev/null | grep -q .; then
+    if ! command curl -6 -s -o /dev/null -m 8 "https://$host/" && command curl -4 -s -o /dev/null -m 8 "https://$host/"; then
+      D_IPV6=0; diag_kv ko "IPv6" "le réseau IPv6 ne fonctionne pas"
+    fi
+  fi
+
+  D_CA=1
+  if is_deb && [[ -n "$LAST_OUT" && -f "$LAST_OUT" ]] && grep -qiE 'certificate|No system certificates' "$LAST_OUT"; then
+    D_CA=0; diag_kv ko "Certificats" "certificats racine absents ou invalides"
+  fi
+
+  free=$(df -P -m /var 2>/dev/null | awk 'NR == 2 {print $4}')
+  if [[ -n "$free" ]] && (( free < 1024 )); then diag_kv ko "Disque" "moins de 1 Go libre dans /var"; fi
+}
+
+# --- Solutions (lancées comme des étapes : x/xsh arrêtent en cas d'échec) ----
+backup_file() { # fichier ou dossier → copie dans BACKUP_DIR (une seule fois)
+  if (( ! SIMULATION )) && [[ -e "$BACKUP_DIR/${1##*/}" ]]; then return 0; fi
+  if (( SIMULATION )) || [[ -e "$1" ]]; then
+    x mkdir -p "$BACKUP_DIR"
+    x cp -a "$1" "$BACKUP_DIR/"
+  fi
+  return 0
+}
+
+set_dnf_opt() { # clé valeur → /etc/dnf/dnf.conf (section [main])
+  backup_file /etc/dnf/dnf.conf
+  x sed -i "/^$1=/d" /etc/dnf/dnf.conf
+  append_file /etc/dnf/dnf.conf <<<"$1=$2"
+}
+
+fix_dns() {
+  if [[ "$DNS_MODE" == "resolvectl" ]]; then
+    x resolvectl dns "$DNS_IFACE" 1.1.1.1 8.8.8.8
+  else
+    x mkdir -p "$BACKUP_DIR"
+    xsh "cat /etc/resolv.conf > '$BACKUP_DIR/resolv.conf'"
+    xsh "{ printf 'nameserver 1.1.1.1\nnameserver 8.8.8.8\n'; grep -v '^nameserver' '$BACKUP_DIR/resolv.conf'; } > /etc/resolv.conf"
+  fi
+}
+
+fix_time() {
+  xsh "timedatectl set-ntp true 2>/dev/null || true"
+  x date -s "@$TIME_REMOTE"
+  xsh "hwclock --systohc 2>/dev/null || true"
+}
+
+fix_ipv4() {
+  if is_deb; then
+    write_file /etc/apt/apt.conf.d/99installeur-ipv4 644 <<<'Acquire::ForceIPv4 "true";'
+  else
+    set_dnf_opt ip_resolve 4
+  fi
+}
+
+fix_cache() {
+  if is_deb; then
+    x apt-get clean
+    xsh "rm -rf /var/lib/apt/lists/*"
+  else
+    x dnf -y clean all
+  fi
+}
+
+fix_https() {
+  local f expr files=()
+  if is_deb; then
+    backup_file /etc/apt/sources.list
+    backup_file /etc/apt/sources.list.d
+    expr='s#http://security\.debian\.org(/debian-security)?#https://deb.debian.org/debian-security#g;'
+    expr+='s#http://(deb|ftp\.[a-z0-9.-]+|httpredir)\.debian\.org/debian#https://deb.debian.org/debian#g;'
+    expr+='s#http://([a-z]{2}\.)?archive\.ubuntu\.com/ubuntu#https://archive.ubuntu.com/ubuntu#g;'
+    expr+='s#http://security\.ubuntu\.com/ubuntu#https://security.ubuntu.com/ubuntu#g;'
+    expr+='s#http://repo\.zabbix\.com#https://repo.zabbix.com#g'
+    if (( SIMULATION )); then
+      files=(/etc/apt/sources.list "/etc/apt/sources.list.d/*")
+    else
+      shopt -s nullglob
+      files=(/etc/apt/sources.list /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources)
+      shopt -u nullglob
+    fi
+  else
+    backup_file /etc/yum.repos.d
+    expr='s@^(mirrorlist|metalink)=@#\1=@;s@^#[[:space:]]*baseurl=@baseurl=@;/^baseurl=/ s@http://@https://@'
+    if (( SIMULATION )); then
+      files=("/etc/yum.repos.d/${DISTRO}*.repo")
+    else
+      shopt -s nullglob nocaseglob
+      files=(/etc/yum.repos.d/almalinux*.repo /etc/yum.repos.d/rocky*.repo)
+      shopt -u nullglob nocaseglob
+    fi
+  fi
+  for f in "${files[@]}"; do
+    if (( SIMULATION )) || [[ -f "$f" ]]; then x sed -i -E "$expr" "$f"; fi
+  done
+  if is_rpm; then zabbix_repo_https; fi
+  if (( SIMULATION )); then SIM_HTTPS_DONE=1; fi
+  return 0
+}
+
+zabbix_repo_https() { # le dépôt Zabbix en HTTPS (le HTTP peut être filtré)
+  if is_deb; then
+    xsh "sed -i 's#http://repo.zabbix.com#https://repo.zabbix.com#g' /etc/apt/sources.list.d/zabbix* 2>/dev/null || true"
+  else
+    xsh "sed -i 's#http://repo.zabbix.com#https://repo.zabbix.com#g' /etc/yum.repos.d/zabbix*.repo 2>/dev/null || true"
+  fi
+}
+
+fix_ca() { # Debian/Ubuntu : réinstalle les certificats racine (les paquets restent vérifiés par signature)
+  x apt_get -o Acquire::https::Verify-Peer=false update
+  x apt_get -o Acquire::https::Verify-Peer=false install --reinstall ca-certificates
+  x update-ca-certificates
+}
+
+fix_proxy() {
+  if is_deb; then
+    write_file /etc/apt/apt.conf.d/95installeur-proxy 644 <<EOF
+Acquire::http::Proxy "$PROXY_URL";
+Acquire::https::Proxy "$PROXY_URL";
+EOF
+  else
+    set_dnf_opt proxy "$PROXY_URL"
+  fi
+}
+
+ask_proxy() { # → 0 si une adresse de proxy a été donnée
+  local a
+  blank
+  note "Dernière piste : certains réseaux imposent un proxy pour sortir sur Internet."
+  while :; do
+    q_prompt "Adresse du proxy" "(ex. http://10.0.0.1:3128, vide = aucun)"
+    read_answer a
+    a=$(trim "$a")
+    if [[ -z "$a" ]]; then return 1; fi
+    if [[ "$a" =~ ^https?://[^[:space:]]+$ ]]; then
+      PROXY_URL="$a"
+      export http_proxy="$a" https_proxy="$a" HTTP_PROXY="$a" HTTPS_PROXY="$a"
+      export no_proxy="localhost,127.0.0.1,::1" NO_PROXY="localhost,127.0.0.1,::1"
+      return 0
+    fi
+    retry "Format attendu : http://adresse:port"
+  done
+}
+
+try_fix() { # libellé fonction → 0 si les dépôts répondent après cette solution
+  local rc cmds=()
+  FIX_APPLIED=0
+  spin_run "$1" "$2"
+  rc=$?
+  if (( rc != 0 )); then fix_line ko "$1" "échec"; return 1; fi
+  FIX_APPLIED=1
+  cmds=("${SIM_CMDS[@]}")
+  spin_run "$1 : nouvel essai" pkg_refresh
+  rc=$?
+  SIM_CMDS=("${cmds[@]}")
+  if (( rc == 0 )); then fix_line ok "$1" "réparé"; return 0; fi
+  fix_line nul "$1" "sans effet"
+  return 1
+}
+
+repair_done() {
+  local r
+  blank
+  ok_line "Accès aux dépôts réparé."
+  if (( ${#REPAIRS[@]} )); then
+    note "Modifications faites sur le serveur :"
+    for r in "${REPAIRS[@]}"; do note "  $G_MID $r"; done
+    note "Fichiers d'origine sauvegardés dans $BACKUP_DIR"
+  fi
+  log "Dépôts réparés : ${REPAIRS[*]:-aucune modification}"
+}
+
+restore_all() { # remet les fichiers d'origine (aucune solution n'a marché)
+  if (( SIMULATION )) || [[ -z "$BACKUP_DIR" || ! -d "$BACKUP_DIR" ]]; then return 0; fi
+  if [[ -d "$BACKUP_DIR/yum.repos.d" ]]; then cp -a "$BACKUP_DIR/yum.repos.d/." /etc/yum.repos.d/; fi
+  if [[ -d "$BACKUP_DIR/sources.list.d" ]]; then cp -a "$BACKUP_DIR/sources.list.d/." /etc/apt/sources.list.d/; fi
+  if [[ -f "$BACKUP_DIR/sources.list" ]]; then cp -a "$BACKUP_DIR/sources.list" /etc/apt/sources.list; fi
+  if [[ -f "$BACKUP_DIR/dnf.conf" ]]; then cp -a "$BACKUP_DIR/dnf.conf" /etc/dnf/dnf.conf; fi
+  rm -f /etc/apt/apt.conf.d/99installeur-ipv4 /etc/apt/apt.conf.d/95installeur-proxy
+  note "Les fichiers de configuration d'origine ont été remis en place."
+}
+
+repair_failed() {
+  blank
+  err_line "Les dépôts de $DIST_LABEL restent inaccessibles malgré toutes les solutions essayées."
+  restore_all
+  if [[ -n "$D_HTTP_APP" ]]; then note "Un pare-feu FortiGate bloque l'application « $D_HTTP_APP »."; fi
+  note "À demander à l'administrateur réseau : autoriser l'accès à $(official_path | cut -d/ -f1),"
+  if [[ -n "$D_HTTP_APP" ]]; then
+    note "ainsi que l'application « $D_HTTP_APP », en HTTP comme en HTTPS."
+  else
+    note "en HTTP comme en HTTPS."
+  fi
+  if (( ! D_DNS )); then note "Vérifiez aussi le DNS du serveur (/etc/resolv.conf) et la passerelle."; fi
+  note "Journal complet : $LOG_FILE"
+  log "Dépôts toujours inaccessibles après réparation : ${REPAIRS[*]:-aucune modification}"
+  exit 1
+}
+
+repair() {
+  local f fixes=()
+  if (( ! D_DNS )); then fixes+=(dns); fi
+  if (( D_TIME != 0 )); then fixes+=(heure); fi
+  if (( ! D_IPV6 )); then fixes+=(ipv4); fi
+  if (( ! D_HTTP )); then fixes+=(https cache); else fixes+=(cache https); fi
+  if is_deb; then fixes+=(ca); fi
+  fixes+=(proxy)
+
+  blank
+  title "Réparation automatique"
+  for f in "${fixes[@]}"; do
+    case "$f" in
+      dns)
+        DNS_MODE="file"
+        if [[ -L /etc/resolv.conf ]] && command -v resolvectl >/dev/null 2>&1; then
+          DNS_MODE="resolvectl"
+          DNS_IFACE=$(ip route show default 2>/dev/null | awk '{print $5; exit}')
+        fi
+        try_fix "DNS publics pendant l'installation" fix_dns && { DNS_CHANGED=$FIX_APPLIED; repair_done; return 0; }
+        DNS_CHANGED=$FIX_APPLIED ;;
+      heure)
+        try_fix "Remise à l'heure du serveur" fix_time && { REPAIRS+=("heure synchronisée (NTP activé)"); repair_done; return 0; }
+        if (( FIX_APPLIED )); then REPAIRS+=("heure synchronisée (NTP activé)"); fi ;;
+      ipv4)
+        try_fix "Téléchargements forcés en IPv4" fix_ipv4 && { FORCE_IPV4=1; REPAIRS+=("IPv4 forcé pour les paquets"); repair_done; return 0; }
+        if (( FIX_APPLIED )); then FORCE_IPV4=1; REPAIRS+=("IPv4 forcé pour les paquets"); fi ;;
+      cache)
+        try_fix "Nettoyage du cache des paquets" fix_cache && { repair_done; return 0; } ;;
+      https)
+        try_fix "Dépôts officiels en HTTPS" fix_https && { REPAIRS+=("dépôts officiels en HTTPS"); repair_done; return 0; }
+        if (( FIX_APPLIED )); then REPAIRS+=("dépôts officiels en HTTPS"); fi ;;
+      ca)
+        if (( ! D_CA )); then
+          try_fix "Certificats racine" fix_ca && { REPAIRS+=("certificats racine réinstallés"); repair_done; return 0; }
+        fi ;;
+      proxy)
+        if ask_proxy; then
+          blank
+          try_fix "Proxy $PROXY_URL" fix_proxy && { REPAIRS+=("proxy $PROXY_URL"); repair_done; return 0; }
+          if (( FIX_APPLIED )); then REPAIRS+=("proxy $PROXY_URL"); fi
+        fi ;;
+    esac
+  done
+  repair_failed
+}
+
+repos_check() {
+  local rc ok_txt="les dépôts répondent"
+  if (( SIMULATION )); then ok_txt="simulé"; fi
+  blank
+  title "Accès aux dépôts de $DIST_LABEL"
+  spin_run "Mise à jour de la liste des paquets" pkg_refresh
+  rc=$?
+  if (( rc == 0 )); then fix_line ok "Mise à jour de la liste des paquets" "$ok_txt"; return 0; fi
+  fix_line ko "Mise à jour de la liste des paquets" "échec"
+  warn_line "Les dépôts ne répondent pas : recherche de la cause et réparation."
+  log "Dépôts inaccessibles : lancement du diagnostic"
+  diagnose
+  repair
+}
+
+sources_check() { # « nom|url »... → 0 si toutes les sources externes répondent
+  local item name url bad=0
+  if (( SIMULATION )); then return 0; fi
+  for item in "$@"; do
+    name="${item%%|*}"
+    url="${item#*|}"
+    probe "$url"
+    if [[ "$PROBE_CODE" == "200" ]]; then continue; fi
+    bad=1
+    if (( PROBE_BLOCK )); then
+      err_line "$name : bloqué par le pare-feu du réseau${PROBE_APP:+ (application « $PROBE_APP »)}."
+    elif [[ "$PROBE_CODE" == "000" ]]; then
+      err_line "$name : injoignable ($url)."
+    else
+      err_line "$name : réponse inattendue (code $PROBE_CODE)."
+    fi
+  done
+  if (( bad )); then
+    note "Rien n'a été modifié. Faites autoriser ces adresses par l'administrateur réseau, puis relancez."
+    return 1
+  fi
+  return 0
+}
+
+restore_dns() {
+  if (( ! DNS_CHANGED || SIMULATION )); then return 0; fi
+  if [[ "$DNS_MODE" == "resolvectl" ]]; then
+    resolvectl revert "$DNS_IFACE" 2>/dev/null
+  elif [[ -f "$BACKUP_DIR/resolv.conf" ]]; then
+    cat "$BACKUP_DIR/resolv.conf" >/etc/resolv.conf
+  fi
+  DNS_CHANGED=0
+  note "DNS d'origine rétabli."
 }
 
 # =============================================================================
@@ -825,12 +1300,14 @@ zbx_repo() {
   if is_deb; then
     x curl -fsSL -o /tmp/zabbix-release.deb "$url"
     x dpkg -i /tmp/zabbix-release.deb
+    zabbix_repo_https
     x apt_get update
   else
     if [[ -f /etc/yum.repos.d/epel.repo ]] && ! grep -q 'excludepkgs=zabbix' /etc/yum.repos.d/epel.repo; then
       x sed -i '/^\[epel\]/a excludepkgs=zabbix*' /etc/yum.repos.d/epel.repo
     fi
     x rpm -Uvh --replacepkgs "$url"
+    zabbix_repo_https
     x dnf clean all
   fi
 }
@@ -989,6 +1466,7 @@ install_zabbix() {
     return 0
   fi
   if ! check_support zabbix; then return 0; fi
+  if ! sources_check "Dépôt Zabbix|$(zbx_release_url)"; then return 0; fi
   note "Entrée = garder la valeur entre parenthèses."
   blank
   ask_name "Nom de la base de données" zabbix;     ZBX_DB="$REPLY_VAL"
@@ -1062,6 +1540,10 @@ gpgkey=https://rpm.grafana.com/gpg.key
 sslverify=1
 EOF
   fi
+}
+
+gf_key_url() {
+  if is_deb; then printf 'https://apt.grafana.com/gpg-full.key'; else printf 'https://rpm.grafana.com/gpg.key'; fi
 }
 
 gf_repo_ensure() {
@@ -1325,6 +1807,7 @@ install_grafana() {
     note "Pas de réinstallation : on passe directement aux compléments."
   else
     if ! check_support grafana; then return 0; fi
+    if ! sources_check "Dépôt Grafana|$(gf_key_url)"; then return 0; fi
     ask_secret "Mot de passe du compte admin de Grafana"
     GF_PW="$REPLY_SECRET"
     add_secret "$GF_PW"; add_secret "$(json_escape "$GF_PW")"
@@ -1357,6 +1840,11 @@ install_grafana() {
     info_line "Aucun complément ajouté. Rien n'a été modifié."
     return 0
   fi
+
+  local srcs=()
+  if (( doP )); then srcs+=("GitHub (Prometheus)|https://github.com/prometheus/prometheus/releases/latest"); fi
+  if (( doL )); then srcs+=("Dépôt Grafana (Loki, Alloy)|$(gf_key_url)"); fi
+  if (( ${#srcs[@]} )) && ! sources_check "${srcs[@]}"; then return 0; fi
 
   DS_PROM=$doP; DS_LOKI=$doL
   if present prometheus; then DS_PROM=1; fi
@@ -1444,6 +1932,7 @@ install_wazuh() {
     return 0
   fi
   WZ_FORCE=0
+  if ! sources_check "Script Wazuh|$WAZUH_SCRIPT_URL" "Dépôt Wazuh|https://packages.wazuh.com/key/GPG-KEY-WAZUH"; then return 0; fi
   if ! supported wazuh; then
     warn_line "La documentation Wazuh ne cite pas $DIST_LABEL parmi les systèmes pris en charge."
     note "Son script s'installe quand même, mais sans garantie de fonctionnement."
@@ -1546,12 +2035,14 @@ main() {
   setup_input
   detect_system
   trap on_interrupt INT TERM
+  trap restore_dns EXIT
 
   blank
   banner
   blank
   check_system
   choose_distro
+  repos_check
 
   while :; do
     blank

@@ -86,6 +86,34 @@ Autres options : `--ascii` (affichage sans caractères spéciaux), `--aide`.
 > les droits d'accès ne protègent rien : rangez la clé en lieu sûr, ou déplacez ces fichiers vers
 > votre gestionnaire de mots de passe puis supprimez-les.
 
+## Réseau filtré : réparation automatique
+
+Juste après le choix de la distribution, le programme vérifie que les dépôts de paquets répondent.
+Si ce n'est pas le cas, il cherche la cause puis essaie les solutions une par une, jusqu'à ce que ça marche.
+
+**Diagnostic :** DNS, heure du serveur, accès HTTP et HTTPS au dépôt officiel (avec détection d'un
+pare-feu comme FortiGate), IPv6, certificats, place sur le disque.
+
+**Solutions essayées, dans l'ordre utile :**
+
+| Solution | Quand | Ce qui change |
+|---|---|---|
+| DNS publics (1.1.1.1, 8.8.8.8) | le DNS ne répond pas | **temporaire** : le DNS d'origine est remis à la fin |
+| Remise à l'heure | horloge décalée de plus de 5 min | heure corrigée, synchronisation NTP activée |
+| IPv4 forcé | réseau IPv6 défaillant | `/etc/apt/apt.conf.d/99installeur-ipv4` ou `ip_resolve=4` dans `/etc/dnf/dnf.conf` |
+| Nettoyage du cache | toujours | cache des paquets vidé |
+| Dépôts officiels en HTTPS | toujours (en premier si le HTTP est bloqué) | dépôts de la distribution réécrits en HTTPS |
+| Certificats racine | Debian/Ubuntu, erreur de certificat | paquet `ca-certificates` réinstallé |
+| Proxy | en dernier, le programme demande son adresse | `/etc/apt/apt.conf.d/95installeur-proxy` ou `proxy=` dans `/etc/dnf/dnf.conf` |
+
+- Les fichiers d'origine sont sauvegardés dans `/var/lib/installeur-supervision/sauvegardes/<date>/`.
+- Si aucune solution ne marche, le programme remet les fichiers d'origine, explique quoi demander
+  à l'administrateur réseau (par exemple l'application FortiGate bloquée), puis s'arrête.
+- Avant chaque installation, il vérifie aussi que les sources externes répondent (Zabbix, Grafana,
+  GitHub, Wazuh). Si l'une est bloquée, il s'arrête sans rien modifier.
+
+Pour voir la réparation sans rien toucher : `bash install.sh --simulation --simuler-blocage`.
+
 ## En cas d'erreur
 
 Le programme s'arrête à l'étape qui a échoué et affiche les dernières lignes du journal.
