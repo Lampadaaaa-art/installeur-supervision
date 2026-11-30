@@ -1,0 +1,3 @@
+# Le script doit garder des fins de ligne Unix (LF), même récupéré sous Windows
+*.sh   text eol=lf
+*.md   text eol=lf
